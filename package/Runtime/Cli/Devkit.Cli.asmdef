@@ -1,0 +1,10 @@
+{
+  "name": "Devkit.Cli",
+  "rootNamespace": "Devkit.Cli",
+  "references": ["Devkit.Runtime", "Unity.Pipeline.Attributes"],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "autoReferenced": false,
+  "noEngineReferences": false
+}

@@ -1,0 +1,10 @@
+{
+  "name": "app.goodthing.devkit",
+  "version": "0.1.0",
+  "displayName": "Devkit (debug toolkit for agent-driven play testing)",
+  "description": "Game-agnostic debug toolkit: action/state registry, boot strings, fake clock with frame stepping, input injection, screenshots, log channels, audio meters, perf probes, live tuning, offline checks. Driven from the command line through the Unity CLI (ud).",
+  "unity": "6000.0",
+  "dependencies": {
+    "com.unity.inputsystem": "1.11.0"
+  }
+}

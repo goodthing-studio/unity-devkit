@@ -1,0 +1,206 @@
+#!/usr/bin/env node
+// ud — short commands for driving a Unity project through the Unity CLI + app.goodthing.devkit.
+// Run inside a Unity project (any subfolder). `ud help` lists commands. Output: a few lines of text; --json for raw data.
+'use strict';
+const { spawnSync, spawn } = require('child_process');
+const fs = require('fs'), path = require('path'), os = require('os');
+
+const argv = process.argv.slice(2);
+const JSON_OUT = argv.includes('--json'); const args = argv.filter(a => a !== '--json');
+const cmd = args.shift() || 'help';
+
+function findProject(dir) {
+  for (let d = path.resolve(dir); ; d = path.dirname(d)) {
+    if (fs.existsSync(path.join(d, 'ProjectSettings')) && fs.existsSync(path.join(d, 'Assets'))) return d;
+    if (fs.existsSync(path.join(d, 'unity-port', 'ProjectSettings'))) return path.join(d, 'unity-port');
+    if (path.dirname(d) === d) return null;
+  }
+}
+const PROJ = process.env.UD_PROJECT || findProject(process.cwd());
+const UNITY = process.env.UD_UNITY_CLI || (fs.existsSync(path.join(os.homedir(), '.unity/bin/unity')) ? path.join(os.homedir(), '.unity/bin/unity') : 'unity');
+const RUNTIME = process.env.UD_RUNTIME || null; // set by `ud device <name>`: commands go to a player build
+
+function die(msg) { console.error('✗ ' + msg); process.exit(1); }
+function sleep(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+
+// unity command <name> -- --k v ...   → parsed result (string results that look like JSON are parsed)
+// eval's timeout: some Pipeline builds take seconds, others milliseconds. If the editor says it timed out after exactly
+// the number we sent (in ms), it read seconds as ms: send it again ×1000.
+// Once a project's Editor has shown it reads ms, remember that (Library/ud-eval-ms) and send ms from the first try:
+// every wrong first try also printed a red "Failed to handle /api/exec request: Main thread operation timed out after 4ms"
+// in the Editor's Console (2026-11-15: hundreds of them, the user asked to clear the Console).
+const MS_FLAG = PROJ && !RUNTIME ? path.join(PROJ, 'Library', 'ud-eval-ms') : null;
+function uc(name, params = {}, opts = {}) {
+  const small = name === 'eval' && typeof params.timeout === 'number' && params.timeout < 5000;
+  if (small && MS_FLAG && fs.existsSync(MS_FLAG)) return uc0(name, Object.assign({}, params, { timeout: params.timeout * 1000 }), opts);
+  const r = uc0(name, params, opts);
+  if (small && !r.ok) {
+    const m = /timed out after (\d+)ms/.exec(r.error || '');
+    if (m && Number(m[1]) === params.timeout) { if (MS_FLAG) try { fs.writeFileSync(MS_FLAG, '1'); } catch (e) {} return uc0(name, Object.assign({}, params, { timeout: params.timeout * 1000 }), opts); }
+  }
+  return r;
+}
+function uc0(name, params = {}, opts = {}) {
+  const a = ['command', name, '--format', 'json', '--no-banner'];
+  if (RUNTIME) a.push('--runtime', RUNTIME); else a.push('--project-path', PROJ);
+  if (opts.timeout) a.push('--timeout', String(opts.timeout));
+  const keys = Object.keys(params).filter(k => params[k] !== undefined && params[k] !== null);
+  if (keys.length) { a.push('--'); for (const k of keys) a.push('--' + k, typeof params[k] === 'object' ? JSON.stringify(params[k]) : String(params[k])); }
+  let r, env;
+  for (let attempt = 0; ; attempt++) { // the Editor drops its server for a few seconds during domain reloads / entering Play mode: wait it out
+    r = spawnSync(UNITY, a, { encoding: 'utf8', maxBuffer: 64 << 20 });
+    try { env = JSON.parse(r.stdout); } catch (e) { env = null; }
+    const msg = env ? JSON.stringify(env.errors || '') : (r.stdout || '') + (r.stderr || '');
+    if (!opts.noRetry && attempt < 40 && /Network error|Cannot connect|EDITOR_NOT_READY|ECONNREFUSED|domain reload|Connection reset|timed out|Invalid response format/i.test(msg) && !(env && env.success)) { sleep(1500); continue; }
+    break;
+  }
+  if (!env) return { ok: false, error: (r.stdout || '') + (r.stderr || ''), raw: true };
+  if (!env.success) return { ok: false, error: (env.errors || []).map(e => e.code + ': ' + String(e.message).replace(/Available: \[.*\]/s, '(ud raw list for all)')).join('; ').slice(0, 1500) };
+  let d = env.data; if (d && typeof d === "object" && "result" in d && ("command" in d || Object.keys(d).length <= 3)) d = d.result;
+  if (typeof d === 'string') { try { d = JSON.parse(d); } catch (e) {} }
+  if (d && typeof d === 'object' && 'ok' in d && ('result' in d || 'error' in d)) return d; // dk_* envelope
+  return { ok: true, result: d };
+}
+// Pipeline moved its commands into groups (editor_play -> editor.playmode start ...). Try the current name first, then
+// the old one, so projects still on an older Pipeline keep working.
+// Also try the next variant on INVALID_COMMAND_ARGS: Pipeline builds differ in parameter spelling (enable / enabled, interval_ms / interval-ms).
+function ucv(variants, opts) { let r; for (const [name, params] of variants) { r = uc(name, params, opts); if (r.ok || !/COMMAND_NOT_FOUND|INVALID_COMMAND_ARGS/.test(r.error || '')) return r; } return r; }
+const P = {
+  play: () => ucv([['editor.playmode start'], ['editor_play']]),
+  stop: () => ucv([['editor.playmode stop'], ['editor_stop']]),
+  autotick: () => ucv([['editor.set_auto_tick', { enable: true, interval_ms: 16 }], ['editor.set_auto_tick', { enabled: true, 'interval-ms': 16 }], ['set_autotick', { enable: true, interval_ms: 16 }]]),
+  status: () => ucv([['console.status'], ['console_status']]),
+  quit: () => ucv([['editor.quit'], ['quit']]),
+};
+function must(r, what) { if (!r.ok) die((what ? what + ': ' : '') + (r.error || 'failed') + (r.where ? '\n  at ' + r.where : '')); return r.result; }
+function evalCs(code, timeoutMs) { const r = uc('eval', { code, timeout: (timeoutMs || 10000) / 1000 }, { timeout: Math.ceil((timeoutMs || 10000) / 1000) + 30 }); if (!r.ok) return r; const d = r.result; if (d && d.success === false) return { ok: false, error: JSON.stringify(d.diagnostics || d) }; return { ok: true, result: d && 'result' in d ? d.result : d }; }
+function reachable() { const r = uc('eval', { code: 'return UnityEngine.Application.unityVersion;', timeout: 4 }, { noRetry: true }); return r.ok; }
+function out(x) { if (JSON_OUT || typeof x !== 'string') console.log(typeof x === 'string' ? x : JSON.stringify(x, null, 1)); else console.log(x); }
+
+function editorBin() {
+  const ver = (fs.readFileSync(path.join(PROJ, 'ProjectSettings/ProjectVersion.txt'), 'utf8').match(/m_EditorVersion: (\S+)/) || [])[1];
+  const p = `/Applications/Unity/Hub/Editor/${ver}/Unity.app/Contents/MacOS/Unity`;
+  if (!fs.existsSync(p)) die('editor ' + ver + ' not found at ' + p);
+  return p;
+}
+
+const C = {
+  help() {
+    out(`ud — drive a Unity project (project: ${PROJ || '(none found)'})
+  up [--gui]              start an Editor if none answers (default: resident batch-mode Editor), wait until ready, report compile errors
+  down                    quit the Editor
+  play [boot]             enter Play mode, prove frames advance, then apply a boot string (e.g. "play=forest-1&at=36")
+  stop                    exit Play mode
+  recompile               recompile scripts, print errors (file:line message)
+  list                    the game's registered actions and states
+  do <action> [args…]     run an action        get [state|*]   read a state
+  boot <spec|@preset>     apply a boot string
+  clock on|off|status     fake clock           step [frames] [--dt s] [--to sec | --jump sec]   advance the fake clock (--to: frame by frame until that song second; --jump: jump, smoothing lags)
+  press [device] [control] [--at sec] [--hold s]   inject input (keyboard space / gamepad buttonSouth / touch 0.75,0.5)
+  shot [name] [--width 960] [--full]   screenshot -> Screenshots/<name>.png (+ .json state)
+  sheet <out.png> <a.png> <b.png> … [--cols 3] [--titles "x,y"]   contact sheet with titles
+  errors [--clear]        errors/exceptions (dedup)          log [channel] [--tail 30]
+  eval "<C#>"             run C# in the Editor (return value printed)
+  device <runtime>        print the env line that sends later commands to a player build
+  raw <command> [--k v]   any unity command`);
+  },
+
+  up() {
+    if (!PROJ) die('no Unity project here');
+    if (reachable()) { out('Editor ready (already running)'); return C.compileState(); }
+    const gui = args.includes('--gui');
+    const log = path.join(PROJ, 'Logs', 'editor.log');
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    const a = gui ? ['-projectPath', PROJ, '-logFile', log] : ['-batchmode', '-projectPath', PROJ, '-logFile', log];
+    const p = spawn(editorBin(), a, { detached: true, stdio: 'ignore' }); p.unref();
+    out(`starting ${gui ? 'GUI' : 'batch-mode'} Editor (pid ${p.pid}), log: ${log}`);
+    const t0 = Date.now();
+    while (Date.now() - t0 < 300000) {
+      sleep(3000);
+      if (reachable()) { out(`Editor ready after ${Math.round((Date.now() - t0) / 1000)}s`); return C.compileState(); }
+      try { const l = fs.readFileSync(log, 'utf8'); if (/Safe Mode|compilation errors/i.test(l) && !/Pipeline/.test(l)) { die('Editor is in Safe Mode (compile errors). Errors from log:\n' + l.split('\n').filter(x => /error CS/.test(x)).slice(0, 20).join('\n')); } } catch (e) {}
+    }
+    die('Editor did not answer within 300s; see ' + log);
+  },
+
+  compileState() {
+    const r = P.status(); const g = r.ok && r.result ? (r.result.groundTruth || r.result) : {};
+    if (g.compilationFailed || g.compileFailed || g.hasCompileErrors) { out('✗ compile errors:'); C.errors(); }
+  },
+
+  down() { P.quit(); out('quit sent'); },
+
+  play() {
+    must(P.autotick(), 'set_auto_tick');
+    evalCs('UnityEngine.Application.runInBackground = true; return 1;');
+    const st = evalCs('return UnityEditor.EditorApplication.isPlaying;');
+    if (!(st.ok && st.result === true)) {
+      must(P.play(), 'playmode start');
+      const t0 = Date.now(); let ok = false;
+      while (Date.now() - t0 < 120000) { sleep(1500); const r = evalCs('return UnityEditor.EditorApplication.isPlaying && !UnityEditor.EditorApplication.isCompiling;', 3000); if (r.ok && r.result === true) { ok = true; break; } }
+      if (!ok) die('Play mode did not start (see ud errors)');
+    }
+    const f0 = evalCs('return UnityEngine.Time.frameCount;'); sleep(600); const f1 = evalCs('return UnityEngine.Time.frameCount;');
+    if (!(f0.ok && f1.ok && f1.result > f0.result)) die(`frames are not advancing (frameCount ${f0.result} -> ${f1.result}); try ud stop / ud play, or ud raw editor.set_auto_tick`);
+    out(`playing, frames advancing (${f0.result} -> ${f1.result})`);
+    const spec = args.find(a => !a.startsWith('--'));
+    if (spec) out(must(uc('dk_boot', { spec }), 'boot'));
+    C.errorsShort();
+  },
+
+  stop() { must(P.stop(), 'playmode stop'); out('stopped'); },
+
+  recompile() {
+    { const pl = uc('eval', { code: 'return UnityEditor.EditorApplication.isPlaying;', timeout: 4 }, { noRetry: true }); if (pl.ok && pl.result && (pl.result === true || pl.result.result === true)) { P.stop(); out('(stopped Play mode first: recompiling during Play breaks the running game)'); } }
+    // a batch-mode Editor doesn't watch the disk: refresh first so new / deleted files are seen (otherwise the compile can report OK without them)
+    uc('eval', { code: 'UnityEditor.AssetDatabase.Refresh(); return 1;', timeout: 600 }, { timeout: 660 });
+    const r = spawnSync(UNITY, ['recompile', '--project-path', PROJ, '--format', 'json', '--no-banner', '--timeout', '600'], { encoding: 'utf8', maxBuffer: 64 << 20 });
+    let env; try { env = JSON.parse(r.stdout); } catch (e) { die((r.stdout || '') + (r.stderr || '')); }
+    const errs = []; const walk = o => { if (!o || typeof o !== 'object') return; if (Array.isArray(o)) return o.forEach(walk); if (o.file && (o.message || o.msg) && (o.line != null)) errs.push(o); else Object.values(o).forEach(walk); };
+    walk(env.data); walk(env.errors);
+    if (!env.success || errs.length) {
+      if (errs.length) errs.slice(0, 40).forEach(e => out(`${path.relative(PROJ, e.file)}:${e.line}: ${e.message || e.msg}`));
+      else out(JSON.stringify(env.errors || env.data).slice(0, 2000));
+      process.exit(1);
+    }
+    out('compiled OK');
+  },
+
+  list() {
+    const d = must(uc('dk_list'));
+    if (JSON_OUT) return out(d);
+    out(`playing=${d.playing} fakeClock=${d.fakeClock}`);
+    out('actions:'); d.actions.forEach(a => out(`  ${a.name.padEnd(16)} ${a.help}`));
+    out('states:'); d.states.forEach(a => out(`  ${a.name.padEnd(16)} ${a.help}`));
+  },
+  do() { const name = args.shift(); if (!name) die('ud do <action> [args]'); out(JSON.stringify(must(uc('dk_do', { name, args: args.join('|') }, { timeout: 900, noRetry: true }), name))); /* actions can be long (record) and aren't safe to resend */ },
+  get() { const r = must(uc('dk_get', { name: args[0] || '*' })); out(JSON_OUT ? r : JSON.stringify(r, null, 1)); },
+  boot() { out(must(uc('dk_boot', { spec: args[0] }), 'boot')); },
+  clock() { out(JSON.stringify(must(uc('dk_clock', { mode: args[0] || 'status' })))); },
+  step() {
+    const o = opt('dt'), to = opt('to'), jump = opt('jump'); const frames = +(args.find(a => /^\d+$/.test(a) && !isOptVal(a)) || 1);
+    out(JSON.stringify(must(uc('dk_step', { frames, dt: o == null ? undefined : +o, to: to == null ? undefined : +to, jump: jump == null ? undefined : +jump }, { timeout: 600 }), 'step')));
+  },
+  press() {
+    const pos = args.filter(a => !a.startsWith('--') && !isOptVal(a));
+    out(JSON.stringify(must(uc('dk_press', { device: pos[0] || 'keyboard', control: pos[1] || 'space', at: opt('at') == null ? undefined : +opt('at'), hold: opt('hold') == null ? undefined : +opt('hold') }))));
+  },
+  shot() {
+    const name = args.find(a => !a.startsWith('--') && !isOptVal(a)) || 'shot';
+    const width = args.includes('--full') ? 0 : +(opt('width') || 960);
+    out(must(uc('dk_shot', { name, width, dir: opt('dir') || undefined }), 'shot'));
+  },
+  errors() { const e = must(uc('dk_errors', { clear: args.includes('--clear') })); if (!e.length) return out('no errors'); e.forEach(x => out(`${x.type} ×${x.count}: ${x.msg.split('\n')[0]}${x.where ? '\n    ' + x.where : ''}`)); },
+  errorsShort() { const r = uc('dk_errors'); if (r.ok && r.result && r.result.length) { out(`⚠ ${r.result.length} distinct errors:`); r.result.slice(0, 5).forEach(x => out(`  ${x.type} ×${x.count}: ${x.msg.split('\n')[0]}`)); } },
+  log() { const ch = args.find(a => !a.startsWith('--') && !isOptVal(a)) || ''; must(uc('dk_log', { channel: ch, tail: +(opt('tail') || 30), clear: args.includes('--clear') })).forEach(l => out(l)); },
+  eval() { const r = evalCs(args.filter(a => a !== '--timeout' && !isOptVal(a)).join(' '), +(opt('timeout') || 15000)); if (!r.ok) die(r.error); out(typeof r.result === 'string' ? r.result : JSON.stringify(r.result)); },
+  device() { out(`export UD_RUNTIME=${args[0] || '<runtime-name>'}   # later ud commands go to that player build; unset UD_RUNTIME to return to the Editor`); },
+  raw() { const name = args.shift(); const p = {}; for (let i = 0; i < args.length; i++) if (args[i].startsWith('--')) { p[args[i].slice(2)] = args[i + 1]; i++; } out(JSON.stringify(must(uc(name, p)), null, 1)); },
+  sheet() { require(path.join(__dirname, 'sheet.js'))(args, opt); },
+};
+function opt(k) { const i = args.indexOf('--' + k); return i >= 0 ? args[i + 1] : null; }
+function isOptVal(a) { const i = args.indexOf(a); return i > 0 && args[i - 1].startsWith('--') && !['--full', '--clear', '--gui'].includes(args[i - 1]); }
+
+if (!C[cmd]) die('unknown command ' + cmd + ' (ud help)');
+if (cmd !== 'help' && cmd !== 'sheet' && cmd !== 'device' && !PROJ && !RUNTIME) die('no Unity project found from ' + process.cwd());
+C[cmd]();
